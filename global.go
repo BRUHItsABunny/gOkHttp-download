@@ -75,7 +75,7 @@ func GetCurrentIPAddress(hClient *http.Client) (ip string) {
 	}
 	ipPreCast, ok := data["ipString"]
 	if ok {
-		ip = ipPreCast.(string)
+		ip, _ = ipPreCast.(string)
 	}
 	return
 }
@@ -89,17 +89,17 @@ func (global *GlobalDownloadTracker) IdleTimeoutExceeded() bool {
 	idleSince := global.IdleSince.Load()
 	idleTimeout := global.IdleTimeout.Load()
 	if !idleSince.IsZero() {
-		return time.Now().Sub(idleSince) >= time.Duration(idleTimeout)
+		return time.Since(idleSince) >= time.Duration(idleTimeout)
 	}
 	return false
 }
 
 func (global *GlobalDownloadTracker) PollIP(hClient *http.Client) {
+	global.Add(1) // not in the goroutine: Stop could otherwise stop waiting before it runs
 	go global.pollIP(hClient)
 }
 
 func (global *GlobalDownloadTracker) pollIP(hClient *http.Client) {
-	global.Add(1)
 	global.CurrentIP.Store(GetCurrentIPAddress(hClient))
 	i := 0
 	for {
@@ -116,6 +116,7 @@ func (global *GlobalDownloadTracker) pollIP(hClient *http.Client) {
 	global.Done()
 }
 
+// Tick renders the current state and then calls Advance.
 func (global *GlobalDownloadTracker) Tick(humanReadable bool) string {
 	result := &strings.Builder{}
 	if humanReadable {
@@ -123,7 +124,14 @@ func (global *GlobalDownloadTracker) Tick(humanReadable bool) string {
 	} else {
 		global.fmtNonReadable(result)
 	}
+	global.Advance()
+	return result.String()
+}
 
+// Advance ends the current tick without rendering anything: it resets the per-tick
+// counters and updates the idle state that IdleTimeoutExceeded reports. Call it once a
+// second when you draw progress yourself, or use Tick, which calls it. Don't use both.
+func (global *GlobalDownloadTracker) Advance() {
 	global.DeltaBytes.Store(0)
 	global.Tasks.Range(func(k string, v DownloadTask) bool {
 		v.ResetDelta()
@@ -139,7 +147,6 @@ func (global *GlobalDownloadTracker) Tick(humanReadable bool) string {
 		global.IdleValue.Store(idleVal)
 		global.IdleSince.Store(time.Time{})
 	}
-	return result.String()
 }
 
 func (global *GlobalDownloadTracker) fmtNonReadable(result *strings.Builder) {
@@ -166,13 +173,13 @@ func (global *GlobalDownloadTracker) fmtReadable(result *strings.Builder) {
 		Chunk N: [######################################] ($TOTAL_DONE_PERCENT% at $TOTAL_SPEED/s, ETA: $TOTAL_TIME_LEFT)
 
 	*/
-	result.WriteString(fmt.Sprintf("Current IP: %s and last tick %s (%d threads)\n", global.CurrentIP.Load(), global.LastTick.Load().Format(time.RFC3339), global.TotalThreads.Load()))
-	result.WriteString(fmt.Sprintf("Download statistics: %d (%s) out of %d (%s)\nOverall runtime: ", global.DownloadedFiles.Load(), humanize.Bytes(global.DownloadedBytes.Load()), global.TotalFiles.Load(), humanize.Bytes(global.TotalBytes.Load())))
+	fmt.Fprintf(result, "Current IP: %s and last tick %s (%d threads)\n", global.CurrentIP.Load(), global.LastTick.Load().Format(time.RFC3339), global.TotalThreads.Load())
+	fmt.Fprintf(result, "Download statistics: %d (%s) out of %d (%s)\nOverall runtime: ", global.DownloadedFiles.Load(), humanize.Bytes(global.DownloadedBytes.Load()), global.TotalFiles.Load(), humanize.Bytes(global.TotalBytes.Load()))
 	progress(result, global.DeltaBytes.Load(), global.DownloadedBytes.Load(), global.TotalBytes.Load(), 40)
-	result.WriteString(fmt.Sprintf("Running %d downloads:\n", global.Tasks.Len()))
+	fmt.Fprintf(result, "Running %d downloads:\n", global.Tasks.Len())
 
 	global.Tasks.Range(func(k string, v DownloadTask) bool {
-		v.Progress(result)
+		_ = v.Progress(result) // one that can't be drawn doesn't keep the others from it
 		return true
 	})
 }

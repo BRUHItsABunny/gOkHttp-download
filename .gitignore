@@ -1,3 +1,8 @@
 .env
 *.ts
 *.zip
+
+# The IDE, logs, and recorded segments, which are too large and not ours to share.
+.idea/
+*.log
+/testdata/

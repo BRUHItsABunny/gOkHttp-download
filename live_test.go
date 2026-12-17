@@ -1,3 +1,7 @@
+//go:build live
+
+// These tests use the network, and what they need is in .env. They only run with -tags live.
+
 package gokhttp_download
 
 import (
@@ -50,53 +54,23 @@ func initHClient() (*http.Client, error) {
 	return gokhttp_client.NewHTTPClient(clientOpts...)
 }
 
-func TestThreadedDownloadTask_Download(t *testing.T) {
+func TestFileDownloadTask_Live(t *testing.T) {
 	initTestEnv()
 	hClient, err := initHClient()
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-
-	headers := http.Header{
-		"User-Agent": {"bunny"},
+	global := NewGlobalDownloadTracker(30 * time.Second)
+	defer global.Stop()
+	name := os.Getenv("THREADED_TEST_NAME")
+	task := NewFileDownloadTask(global, hClient, name, os.Getenv("THREADED_TEST"), FileLimits{Threads: 3},
+		gokhttp_requests.NewHeaderOption(http.Header{"User-Agent": {"bunny"}}), gokhttp_requests.NewURLParamOption(url.Values{"param1": {"bunny"}}))
+	if err = task.Download(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	values := url.Values{
-		"param1": {"bunny"},
+	if hash, err := hashSHA(name, os.Getenv("THREADED_SHA_256")); err != nil {
+		t.Errorf("%s: %v", hash, err)
 	}
-	reqOpts := []gokhttp_requests.Option{
-		gokhttp_requests.NewHeaderOption(headers),
-		gokhttp_requests.NewURLParamOption(values),
-	}
-
-	global := NewGlobalDownloadTracker(time.Second * time.Duration(3))
-	global.PollIP(hClient)
-	task, err := NewThreadedDownloadTask(context.Background(), hClient, global, os.Getenv("THREADED_TEST_NAME"), os.Getenv("THREADED_TEST"), 3, 0, reqOpts...)
-	if err != nil {
-		t.Error(err)
-	}
-
-	go func() {
-		err := task.Download(context.Background())
-		if err != nil {
-			t.Error(err)
-		}
-	}()
-	global.TotalFiles.Inc()
-	for {
-		if global.GraceFulStop.Load() || global.IdleTimeoutExceeded() {
-			global.Stop()
-			break
-		}
-		fmt.Println(global.Tick(true))
-		time.Sleep(time.Second)
-	}
-
-	hash, err := hashSHA(os.Getenv("THREADED_TEST_NAME"), os.Getenv("THREADED_SHA_256"))
-	if err != nil {
-		t.Error(err)
-	}
-	fmt.Println(fmt.Sprintf("hash: %s", hash))
-
 }
 
 func TestStreamHLSTask_Download(t *testing.T) {

@@ -31,7 +31,7 @@ func loadTestSegments(t *testing.T) (videoInit string, audioInit string, videoSe
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("reading testdata: %v", err)
+		t.Skipf("the recorded segments are not here, they are too large for the repo: %v", err)
 	}
 
 	videoRe := regexp.MustCompile(`^\d+_video_seg_\d+_(\d+)_`)
@@ -213,10 +213,14 @@ func TestFMP4DemuxerToTS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	concatVideo.Write(videoInitData)
+	if _, err := concatVideo.Write(videoInitData); err != nil {
+		t.Fatal(err)
+	}
 	for _, seg := range videoSegs {
 		data, _ := os.ReadFile(seg.path)
-		concatVideo.Write(data)
+		if _, err := concatVideo.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
 	concatVideo.Close()
 
@@ -225,10 +229,14 @@ func TestFMP4DemuxerToTS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	concatAudio.Write(audioInitData)
+	if _, err := concatAudio.Write(audioInitData); err != nil {
+		t.Fatal(err)
+	}
 	for _, seg := range audioSegs {
 		data, _ := os.ReadFile(seg.path)
-		concatAudio.Write(data)
+		if _, err := concatAudio.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
 	concatAudio.Close()
 
@@ -387,18 +395,26 @@ func TestMergeM4SToMP4(t *testing.T) {
 	concatAudioPath := filepath.Join(t.TempDir(), "concat_audio.mp4")
 
 	concatVideo, _ := os.Create(concatVideoPath)
-	concatVideo.Write(videoInitData)
+	if _, err := concatVideo.Write(videoInitData); err != nil {
+		t.Fatal(err)
+	}
 	for _, seg := range videoSegs {
 		data, _ := os.ReadFile(seg.path)
-		concatVideo.Write(data)
+		if _, err := concatVideo.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
 	concatVideo.Close()
 
 	concatAudio, _ := os.Create(concatAudioPath)
-	concatAudio.Write(audioInitData)
+	if _, err := concatAudio.Write(audioInitData); err != nil {
+		t.Fatal(err)
+	}
 	for _, seg := range audioSegs {
 		data, _ := os.ReadFile(seg.path)
-		concatAudio.Write(data)
+		if _, err := concatAudio.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
 	concatAudio.Close()
 
@@ -488,12 +504,18 @@ func TestFMP4DemuxerPlayable(t *testing.T) {
 	for _, seg := range allSegs {
 		data, _ := os.ReadFile(seg.path)
 		if seg.isAudio {
-			demux.ProcessAudioSegment(data)
+			if err := demux.ProcessAudioSegment(data); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			demux.ProcessSegment(data)
+			if err := demux.ProcessSegment(data); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	demux.FlushAll()
+	if err := demux.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
 	goFile.Close()
 
 	// Check playability with ffprobe
@@ -562,4 +584,21 @@ var _ mpeg2.TS_STREAM_TYPE
 func init() {
 	// Ensure we reference fmt to avoid unused import
 	_ = fmt.Sprint
+}
+
+// Sound that begins before the first picture can't be shown with anything. It must not come
+// at the end of the recording either.
+func TestFMP4SoundBeforePicture(t *testing.T) {
+	d := &FMP4Demuxer{}
+	if !d.place(true, 5000) || d.place(false, 4980) || !d.place(false, 5000) || !d.place(true, 5040) {
+		t.Error("only the sound before the first picture has to go")
+	}
+	// A stream that starts its times over isn't early.
+	if !d.place(false, 5_000_000) || d.origin != 5000 {
+		t.Error("a later sound was left out")
+	}
+	d.origin = 5_000_000
+	if !d.place(false, 100) {
+		t.Error("the sound after a restart was left out")
+	}
 }

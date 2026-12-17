@@ -10,8 +10,6 @@ import (
 	"net/url"
 	"strings"
 
-	gokhttp_requests "github.com/BRUHItsABunny/gOkHttp/requests"
-	gokhttp_responses "github.com/BRUHItsABunny/gOkHttp/responses"
 	"github.com/etherlabsio/go-m3u8/m3u8"
 )
 
@@ -68,7 +66,7 @@ func parseHexIV(s string) ([]byte, error) {
 // defaultIV builds the implicit IV from a media sequence number.
 func defaultIV(msn int) []byte {
 	iv := make([]byte, aes.BlockSize)
-	binary.BigEndian.PutUint64(iv[8:], uint64(msn))
+	binary.BigEndian.PutUint64(iv[8:], uint64(msn)) //nolint:gosec // a sequence number is not negative
 	return iv
 }
 
@@ -77,17 +75,9 @@ func (st *StreamHLSTask) fetchKey(ctx context.Context, keyURI string) ([]byte, e
 	if v, ok := st.keyCache.Get(keyURI); ok {
 		return v, nil
 	}
-	req, err := gokhttp_requests.MakeGETRequest(ctx, keyURI, st.Opts...)
+	data, _, err := st.get(ctx, keyURI)
 	if err != nil {
-		return nil, fmt.Errorf("requests.MakeGETRequest: %w", err)
-	}
-	resp, err := st.HClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("hClient.Do: %w", err)
-	}
-	data, err := gokhttp_responses.ResponseBytes(resp)
-	if err != nil {
-		return nil, fmt.Errorf("responses.ResponseBytes: %w", err)
+		return nil, err
 	}
 	st.keyCache.Set(keyURI, data)
 	return data, nil

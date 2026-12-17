@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -54,6 +53,10 @@ type HLSStreamSelector struct {
 	AudioIndex int // index into sorted audio renditions (default 0 = first match)
 }
 
+// ErrNotMaster is returned for a playlist that lists segments, not qualities. Such a
+// stream has nothing to choose.
+var ErrNotMaster = errors.New("playlist is not a master playlist")
+
 // SortHLSStreams fetches and parses the master playlist, returning video variants
 // sorted by bandwidth descending and audio renditions for the selected video variant.
 // This allows callers to inspect available qualities before starting a download.
@@ -66,6 +69,10 @@ func SortHLSStreams(ctx context.Context, hClient *http.Client, playlistUrl strin
 	if err != nil {
 		return nil, nil, fmt.Errorf("hClient.Do: %w", err)
 	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_ = resp.Body.Close()
+		return nil, nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
 	respText, err := gokhttp_responses.ResponseText(resp)
 	if err != nil {
 		return nil, nil, fmt.Errorf("responses.ResponseText: %w", err)
@@ -75,7 +82,7 @@ func SortHLSStreams(ctx context.Context, hClient *http.Client, playlistUrl strin
 		return nil, nil, fmt.Errorf("m3u8.ReadString: %w", err)
 	}
 	if !playList.IsMaster() {
-		return nil, nil, errors.New("playlist is not a master playlist")
+		return nil, nil, ErrNotMaster
 	}
 
 	return sortHLSPlaylist(playList)
@@ -89,7 +96,8 @@ func sortHLSPlaylist(playList *m3u8.Playlist) ([]HLSVariant, []HLSAudioRendition
 	}
 
 	// Sort video variants by bandwidth descending
-	sort.Slice(playlists, func(i, j int) bool {
+	// Stable, so that an index means the same each time the playlist is read
+	sort.SliceStable(playlists, func(i, j int) bool {
 		return playlists[i].Bandwidth > playlists[j].Bandwidth
 	})
 
@@ -131,6 +139,7 @@ type SequencedSegment struct {
 	MSN     int
 	Segment *m3u8.SegmentItem
 	Key     *EncryptionInfo // nil when the segment is not encrypted
+	url     string
 }
 
 // SequencedBuffer wraps downloaded segment data with its media sequence number.
@@ -150,6 +159,11 @@ type StreamStats struct {
 	DownloadedSegments *atomic.Uint64 `json:"downloadedSegments"`
 	DownloadedDuration *atomic.Int64  `json:"downloadedDuration"`
 	DownloadedBytes    *atomic.Uint64 `json:"downloadedBytes"`
+	// TotalDuration is the playing time of the whole stream in milliseconds. It is 0 until
+	// the playlist says where the stream ends: at once for VOD, at the end for live.
+	TotalDuration *atomic.Int64 `json:"totalDuration"`
+	// MissedSegments is how many segments HLSLimits.SkipFailed skipped.
+	MissedSegments *atomic.Uint64 `json:"missedSegments"`
 }
 
 type StreamHLSTask struct {
@@ -182,6 +196,12 @@ type StreamHLSTask struct {
 	outputFile *os.File
 	initDone   chan struct{} // closed after getSegments finishes initialization
 
+	// Limits bounds parallel requests and retries
+	Limits HLSLimits `json:"-"`
+	// What is being downloaded, set before initDone is closed. audio is nil without a
+	// separate audio stream, and video is nil when opening the stream failed.
+	video, audio *hlsTrack
+
 	// Stream selection
 	StreamSelector *HLSStreamSelector `json:"-"`
 
@@ -195,14 +215,23 @@ type StreamHLSTask struct {
 	audioWg           sync.WaitGroup
 }
 
+// Download records the stream until it ends (EXT-X-ENDLIST), until the tracker is
+// stopped, or until ctx ends. It returns once everything received has been written.
 func (st *StreamHLSTask) Download(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// Cancel context when GraceFulStop is set so HTTP requests and selects unblock
+	done := ctx.Done() // ctx itself is replaced below
 	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
 		for !st.Global.GraceFulStop.Load() {
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-ticker.C:
+			case <-done:
+				return
+			}
 		}
 		cancel()
 	}()
@@ -223,10 +252,11 @@ func (st *StreamHLSTask) Download(ctx context.Context) error {
 		return nil
 	})
 	errGr.Go(func() error {
-		err := st.mergeSegments(ctx)
+		err := guard(func() error { return st.mergeSegments(ctx) })
 		if err != nil {
 			return fmt.Errorf("st.mergeSegments: %w", err)
 		}
+		cancel() // the last segment is written, or the task was stopped
 		return nil
 	})
 	errGr.Go(func() error {
@@ -236,30 +266,20 @@ func (st *StreamHLSTask) Download(ctx context.Context) error {
 
 	// Block until done
 	st.Global.Add(1)
+	defer st.Global.Done()
 	st.Global.TotalThreads.Inc()
+	defer st.Global.TotalThreads.Dec()
 	err := errGr.Wait()
-
-	// Wait for audio goroutines to finish
 	st.audioWg.Wait()
 
 	if err != nil {
-		st.Global.Done()
-		return fmt.Errorf("errGr.Wait: %w", err)
+		err = fmt.Errorf("errGr.Wait: %w", err)
 	}
-	st.Global.Done()
-	st.Global.TotalThreads.Dec()
-
-	// Close output file
 	if st.outputFile != nil {
 		if closeErr := st.outputFile.Close(); closeErr != nil && err == nil {
 			err = fmt.Errorf("outputFile.Close: %w", closeErr)
 		}
-	} else if st.Muxer != nil {
-		if closeErr := st.Muxer.F.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("st.Muxer.F.Close: %w", closeErr)
-		}
 	}
-
 	return err
 }
 
@@ -268,9 +288,22 @@ func (st *StreamHLSTask) Type() DownloadType {
 }
 
 func (st *StreamHLSTask) Progress(sb *strings.Builder) error {
-	sb.WriteString(fmt.Sprintf("%s\n", Truncate(st.FileLocation.Load(), 128, 0)))
-	sb.WriteString(fmt.Sprintf("Downloading stream: %s in data, %s in playtime and %d segments\n", humanize.Bytes(st.TaskStats.DownloadedBytes.Load()), (time.Duration(st.TaskStats.DownloadedDuration.Load()) * time.Millisecond).Round(time.Second).String(), st.TaskStats.DownloadedSegments.Load()))
+	fmt.Fprintf(sb, "%s\n", Truncate(st.FileLocation.Load(), 128, 0))
+	fmt.Fprintf(sb, "Downloading stream: %s in data, %s in playtime and %d segments\n", humanize.Bytes(st.TaskStats.DownloadedBytes.Load()), (time.Duration(st.TaskStats.DownloadedDuration.Load()) * time.Millisecond).Round(time.Second).String(), st.TaskStats.DownloadedSegments.Load())
 	return nil
+}
+
+// Snapshot returns the task's numbers as they are now.
+func (st *StreamHLSTask) Snapshot() TaskSnapshot {
+	return TaskSnapshot{
+		Type:            st.TaskType,
+		FileLocation:    st.FileLocation.Load(),
+		DownloadedBytes: st.TaskStats.DownloadedBytes.Load(),
+		Segments:        st.TaskStats.DownloadedSegments.Load(),
+		Duration:        time.Duration(st.TaskStats.DownloadedDuration.Load()) * time.Millisecond,
+		TotalDuration:   time.Duration(st.TaskStats.TotalDuration.Load()) * time.Millisecond,
+		Missed:          st.TaskStats.MissedSegments.Load(),
+	}
 }
 
 func (st *StreamHLSTask) ResetDelta() {
@@ -283,7 +316,7 @@ func NewStreamHLSTask(global *GlobalDownloadTracker, hClient *http.Client, playl
 	fileLocation = strings.TrimSuffix(fileLocation, ".mp4")
 
 	fileDir := filepath.Dir(fileLocation)
-	err := os.MkdirAll(fileDir, os.ModePerm)
+	err := os.MkdirAll(fileDir, os.ModePerm) //nolint:gosec // the umask of the user decides
 	if err != nil {
 		return nil, fmt.Errorf("os.MkdirAll: %w", err)
 	}
@@ -316,6 +349,8 @@ func NewStreamHLSTask(global *GlobalDownloadTracker, hClient *http.Client, playl
 			DownloadedSegments: atomic.NewUint64(0),
 			DownloadedDuration: atomic.NewInt64(0),
 			DownloadedBytes:    atomic.NewUint64(0),
+			TotalDuration:      atomic.NewInt64(0),
+			MissedSegments:     atomic.NewUint64(0),
 		},
 		FileName:       atomic.NewString(filepath.Base(fileLocation)),
 		FileLocation:   atomic.NewString(fileLocation),
@@ -335,6 +370,11 @@ func NewStreamHLSTask(global *GlobalDownloadTracker, hClient *http.Client, playl
 }
 
 func (st *StreamHLSTask) cleanUp(ctx context.Context) {
+	select {
+	case <-st.initDone:
+	case <-ctx.Done():
+		return
+	}
 	tickerClean := time.Tick(time.Minute)
 	for {
 		select {
@@ -342,14 +382,14 @@ func (st *StreamHLSTask) cleanUp(ctx context.Context) {
 			return
 		case <-tickerClean:
 			st.SegmentCache.Range(func(key string, val time.Time) bool {
-				if time.Minute < time.Now().Sub(val) {
+				if time.Minute < time.Since(val) {
 					st.SegmentCache.Del(key)
 				}
 				return true
 			})
 			if st.AudioSegmentCache != nil {
 				st.AudioSegmentCache.Range(func(key string, val time.Time) bool {
-					if time.Minute < time.Now().Sub(val) {
+					if time.Minute < time.Since(val) {
 						st.AudioSegmentCache.Del(key)
 					}
 					return true
@@ -369,7 +409,7 @@ func (st *StreamHLSTask) initOutputFile() error {
 	st.FileLocation.Store(fileLocation)
 	st.FileName.Store(filepath.Base(fileLocation))
 
-	f, err := os.OpenFile(fileLocation, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	f, err := os.OpenFile(fileLocation, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666) //nolint:gosec // the umask of the user decides
 	if err != nil {
 		return fmt.Errorf("os.OpenFile: %w", err)
 	}
@@ -381,388 +421,6 @@ func (st *StreamHLSTask) initOutputFile() error {
 	}
 
 	return err
-}
-
-// downloadInitSegment fetches the init segment (EXT-X-MAP URI) and returns its bytes.
-func (st *StreamHLSTask) downloadInitSegment(ctx context.Context, base *url.URL, mapURI string) ([]byte, error) {
-	initURL := buildURLFromBase(base, mapURI)
-	req, err := gokhttp_requests.MakeGETRequest(ctx, initURL, st.Opts...)
-	if err != nil {
-		return nil, fmt.Errorf("requests.MakeGETRequest: %w", err)
-	}
-	resp, err := st.HClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("hClient.Do: %w", err)
-	}
-	data, err := gokhttp_responses.ResponseBytes(resp)
-	if err != nil {
-		return nil, fmt.Errorf("responses.ResponseBytes: %w", err)
-	}
-	return data, nil
-}
-
-// findMapItem iterates playlist items looking for a *m3u8.MapItem (EXT-X-MAP).
-func findMapItem(playList *m3u8.Playlist) *m3u8.MapItem {
-	for _, item := range playList.Items {
-		if mapItem, ok := item.(*m3u8.MapItem); ok {
-			return mapItem
-		}
-	}
-	return nil
-}
-
-func (st *StreamHLSTask) getSegments(ctx context.Context) error {
-	var initClosed bool
-	defer func() {
-		if !initClosed {
-			close(st.initDone)
-		}
-	}()
-
-	var (
-		req      *http.Request
-		resp     *http.Response
-		respText string
-		playList *m3u8.Playlist
-		err      error
-	)
-
-	playlistUrl := st.PlayListUrl.Load()
-
-	// Resolve master playlist to media playlist
-	for !(playList != nil && !playList.IsMaster()) {
-		req, err = gokhttp_requests.MakeGETRequest(ctx, playlistUrl, st.Opts...)
-		if err != nil {
-			return fmt.Errorf("requests.MakeGETRequest: %w", err)
-		}
-		resp, err = st.HClient.Do(req)
-		if err != nil {
-			return fmt.Errorf("hClient.Do: %w", err)
-		}
-		respText, err = gokhttp_responses.ResponseText(resp)
-		if err != nil {
-			return fmt.Errorf("responses.ResponseBytes: %w", err)
-		}
-		playList, err = m3u8.ReadString(respText)
-		if err != nil {
-			return fmt.Errorf("m3u8.ReadString: %w", err)
-		}
-
-		if !playList.IsMaster() {
-			break
-		}
-
-		// Sort variants and select by index
-		variants, audioRenditions, sortErr := sortHLSPlaylist(playList)
-		if sortErr != nil {
-			return fmt.Errorf("sortHLSPlaylist: %w", sortErr)
-		}
-
-		videoIdx := 0
-		audioIdx := 0
-		if st.StreamSelector != nil {
-			videoIdx = st.StreamSelector.VideoIndex
-			audioIdx = st.StreamSelector.AudioIndex
-		}
-		if videoIdx >= len(variants) {
-			videoIdx = len(variants) - 1
-		}
-
-		targetChunkStream := variants[videoIdx].PlaylistItem
-		if targetChunkStream.Bandwidth == 0 {
-			return errors.New("stream can't have 0 bandwidth")
-		}
-
-		// Discover separate audio stream using the selected variant's audio group
-		if targetChunkStream.Audio != nil {
-			// Filter audio renditions matching this variant's audio group
-			var matchingAudio []HLSAudioRendition
-			for _, ar := range audioRenditions {
-				if ar.GroupID == *targetChunkStream.Audio {
-					matchingAudio = append(matchingAudio, ar)
-				}
-			}
-
-			if len(matchingAudio) > 0 {
-				if audioIdx >= len(matchingAudio) {
-					audioIdx = len(matchingAudio) - 1
-				}
-
-				audioMedia := matchingAudio[audioIdx].MediaItem
-				st.HasAudioStream = true
-				audioURL := buildURLFromBase(st.BaseUrl, *audioMedia.URI)
-				st.AudioPlaylistUrl = atomic.NewString(audioURL)
-
-				// Compute audio base URL
-				parsedAudioUrl, parseErr := url.Parse(audioURL)
-				if parseErr == nil {
-					audioPathSplit := strings.Split(parsedAudioUrl.Path, "/")
-					st.AudioBaseUrl = &url.URL{
-						Scheme:     parsedAudioUrl.Scheme,
-						Opaque:     parsedAudioUrl.Opaque,
-						User:       parsedAudioUrl.User,
-						Host:       parsedAudioUrl.Host,
-						Path:       strings.Join(audioPathSplit[:len(audioPathSplit)-1], "/") + "/",
-						OmitHost:   parsedAudioUrl.OmitHost,
-						ForceQuery: parsedAudioUrl.ForceQuery,
-						RawQuery:   parsedAudioUrl.RawQuery,
-						Fragment:   parsedAudioUrl.Fragment,
-					}
-				}
-
-				st.AudioSegmentChan = make(chan SequencedSegment)
-				st.AudioBufferChan = make(chan SequencedBuffer)
-				st.AudioSegmentCache = hashmap.New[string, time.Time]()
-			}
-		}
-
-		playlistUrl = buildURLFromBase(st.BaseUrl, targetChunkStream.URI)
-	}
-
-	// Detect format: check for EXT-X-MAP (fMP4) in the media playlist
-	mapItem := findMapItem(playList)
-	if mapItem != nil {
-		st.Format = StreamFormatFMP4
-	} else {
-		st.Format = StreamFormatTS
-	}
-
-	// Create output file and muxer
-	if err = st.initOutputFile(); err != nil {
-		return fmt.Errorf("initOutputFile: %w", err)
-	}
-
-	// For fMP4: download init segment
-	if st.Format == StreamFormatFMP4 && mapItem != nil {
-		// Compute base URL for media playlist
-		parsedMediaUrl, parseErr := url.Parse(playlistUrl)
-		if parseErr != nil {
-			return fmt.Errorf("url.Parse media playlist: %w", parseErr)
-		}
-		mediaPathSplit := strings.Split(parsedMediaUrl.Path, "/")
-		mediaBaseUrl := &url.URL{
-			Scheme:     parsedMediaUrl.Scheme,
-			Opaque:     parsedMediaUrl.Opaque,
-			User:       parsedMediaUrl.User,
-			Host:       parsedMediaUrl.Host,
-			Path:       strings.Join(mediaPathSplit[:len(mediaPathSplit)-1], "/") + "/",
-			OmitHost:   parsedMediaUrl.OmitHost,
-			ForceQuery: parsedMediaUrl.ForceQuery,
-			RawQuery:   parsedMediaUrl.RawQuery,
-			Fragment:   parsedMediaUrl.Fragment,
-		}
-
-		initData, dlErr := st.downloadInitSegment(ctx, mediaBaseUrl, mapItem.URI)
-		if dlErr != nil {
-			return fmt.Errorf("downloadInitSegment (video): %w", dlErr)
-		}
-		st.FMP4Demuxer.SetInitSegment(initData)
-
-		if st.SaveSegments {
-			n := st.segmentCounter.Inc()
-			saveDir := filepath.Dir(st.FileLocation.Load())
-			_ = os.WriteFile(filepath.Join(saveDir, fmt.Sprintf("%06d_init_video.mp4", n)), initData, 0666)
-		}
-
-		// Download audio init segment if separate audio
-		if st.HasAudioStream {
-			audioPlaylistUrl := st.AudioPlaylistUrl.Load()
-			audioReq, audioErr := gokhttp_requests.MakeGETRequest(ctx, audioPlaylistUrl, st.Opts...)
-			if audioErr != nil {
-				return fmt.Errorf("audio requests.MakeGETRequest: %w", audioErr)
-			}
-			audioResp, audioErr := st.HClient.Do(audioReq)
-			if audioErr != nil {
-				return fmt.Errorf("audio hClient.Do: %w", audioErr)
-			}
-			audioText, audioErr := gokhttp_responses.ResponseText(audioResp)
-			if audioErr != nil {
-				return fmt.Errorf("audio responses.ResponseText: %w", audioErr)
-			}
-			audioPlaylist, audioErr := m3u8.ReadString(audioText)
-			if audioErr != nil {
-				return fmt.Errorf("audio m3u8.ReadString: %w", audioErr)
-			}
-
-			audioMapItem := findMapItem(audioPlaylist)
-			if audioMapItem != nil {
-				audioInitData, audioInitErr := st.downloadInitSegment(ctx, st.AudioBaseUrl, audioMapItem.URI)
-				if audioInitErr != nil {
-					return fmt.Errorf("downloadInitSegment (audio): %w", audioInitErr)
-				}
-				st.FMP4Demuxer.SetAudioInitSegment(audioInitData)
-
-				if st.SaveSegments {
-					n := st.segmentCounter.Inc()
-					saveDir := filepath.Dir(st.FileLocation.Load())
-					_ = os.WriteFile(filepath.Join(saveDir, fmt.Sprintf("%06d_init_audio.mp4", n)), audioInitData, 0666)
-				}
-			}
-		}
-	}
-
-	// Launch audio segment polling goroutine
-	if st.HasAudioStream {
-		st.audioWg.Add(1)
-		go func() {
-			defer st.audioWg.Done()
-			st.getAudioSegments(ctx)
-		}()
-	}
-
-	// Signal that initialization is complete
-	close(st.initDone)
-	initClosed = true
-
-	// Dispatch the media playlist we already fetched during resolution — no
-	// need to wait a tick or re-download it.
-	if !st.dispatchSegments(playList, st.SegmentChan, st.SegmentCache, st.BaseUrl) {
-		return nil
-	}
-	// VOD: the manifest contains the whole stream (EXT-X-ENDLIST present), so
-	// there is nothing more to poll for.
-	if !playList.IsLive() {
-		return nil
-	}
-
-	// Live: reload at the target-duration cadence rather than every second.
-	reload := time.Second
-	if playList.Target > 0 {
-		reload = time.Duration(playList.Target) * time.Second
-	}
-	lastPlaylist := respText
-
-	ticker := time.NewTicker(reload)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			newPlayList, newText, ok := st.fetchPlaylist(ctx, playlistUrl)
-			// Skip re-parsing/dispatch when the manifest hasn't changed.
-			if !ok || newText == lastPlaylist {
-				continue
-			}
-			lastPlaylist = newText
-			playList = newPlayList
-
-			if !st.dispatchSegments(playList, st.SegmentChan, st.SegmentCache, st.BaseUrl) {
-				return nil
-			}
-
-			// Stream ended: playlist has EXT-X-ENDLIST tag
-			if !playList.IsLive() {
-				return nil
-			}
-		}
-	}
-}
-
-// fetchPlaylist downloads and parses a playlist. ok is false on any transient
-// error so callers can simply skip the cycle.
-func (st *StreamHLSTask) fetchPlaylist(ctx context.Context, playlistUrl string) (*m3u8.Playlist, string, bool) {
-	req, err := gokhttp_requests.MakeGETRequest(ctx, playlistUrl, st.Opts...)
-	if err != nil {
-		return nil, "", false
-	}
-	resp, err := st.HClient.Do(req)
-	if err != nil {
-		return nil, "", false
-	}
-	respText, err := gokhttp_responses.ResponseText(resp)
-	if err != nil {
-		return nil, "", false
-	}
-	playList, err := m3u8.ReadString(respText)
-	if err != nil {
-		return nil, "", false
-	}
-	return playList, respText, true
-}
-
-// dispatchSegments walks the playlist items in order, tracking the active
-// EXT-X-KEY, and sends each not-yet-seen segment to ch. The segment cache means
-// previously seen segments are never re-downloaded. Returns false if a graceful
-// stop aborted dispatch.
-func (st *StreamHLSTask) dispatchSegments(playList *m3u8.Playlist, ch chan SequencedSegment, cache *hashmap.Map[string, time.Time], base *url.URL) bool {
-	var currentKey *m3u8.KeyItem
-	segIndex := 0
-	for _, item := range playList.Items {
-		if st.Global.GraceFulStop.Load() {
-			return false
-		}
-
-		if ki, ok := item.(*m3u8.KeyItem); ok {
-			currentKey = ki
-			continue
-		}
-		chunk, ok := item.(*m3u8.SegmentItem)
-		if !ok {
-			continue
-		}
-		msn := playList.Sequence + segIndex
-		segIndex++
-
-		if _, cached := cache.Get(chunk.Segment); !cached {
-			seq := SequencedSegment{
-				MSN:     msn,
-				Segment: chunk,
-				Key:     buildEncryptionInfo(currentKey, base, msn),
-			}
-			if !trySend(ch, seq, st.Global.GraceFulStop) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (st *StreamHLSTask) getAudioSegments(ctx context.Context) {
-	playlistUrl := st.AudioPlaylistUrl.Load()
-	audioBase := st.AudioBaseUrl
-	if audioBase == nil {
-		audioBase = st.BaseUrl
-	}
-
-	reload := time.Second
-	var lastPlaylist string
-
-	// Initial fetch so we don't wait a full interval before the first segments.
-	if playList, respText, ok := st.fetchPlaylist(ctx, playlistUrl); ok {
-		lastPlaylist = respText
-		if !st.dispatchSegments(playList, st.AudioSegmentChan, st.AudioSegmentCache, audioBase) {
-			return
-		}
-		if !playList.IsLive() {
-			return // VOD: whole audio track is in the manifest
-		}
-		if playList.Target > 0 {
-			reload = time.Duration(playList.Target) * time.Second
-		}
-	}
-
-	ticker := time.NewTicker(reload)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			playList, respText, ok := st.fetchPlaylist(ctx, playlistUrl)
-			if !ok || respText == lastPlaylist {
-				continue
-			}
-			lastPlaylist = respText
-
-			if !st.dispatchSegments(playList, st.AudioSegmentChan, st.AudioSegmentCache, audioBase) {
-				return
-			}
-			if !playList.IsLive() {
-				return
-			}
-		}
-	}
 }
 
 func (st *StreamHLSTask) mergeSegments(ctx context.Context) error {
@@ -777,262 +435,154 @@ func (st *StreamHLSTask) mergeSegments(ctx context.Context) error {
 	return st.mergeTSSegments(ctx)
 }
 
+// mergeTSSegments writes video and audio as they arrive.
 func (st *StreamHLSTask) mergeTSSegments(ctx context.Context) error {
-	if st.HasAudioStream {
-		st.audioWg.Add(1)
-		go func() {
-			defer st.audioWg.Done()
-			st.mergeTSAudioSegments(ctx)
-		}()
+	output := &tsOutput{muxer: st.Muxer, damaged: st.damaged}
+	video, audio := st.BufferChan, st.AudioBufferChan
+	if !st.HasAudioStream {
+		audio = nil
 	}
-
-	isFirst := true
-	for {
+	for video != nil || audio != nil {
 		select {
 		case <-ctx.Done():
 			return nil
-		case newBuffer := <-st.BufferChan:
-			buf := bytes.NewBuffer(newBuffer.Data)
-			if isFirst {
-				err := st.Muxer.AddStreams(buf)
-				if err != nil {
-					return fmt.Errorf("controller.Muxer.AddStreams: %w", err)
-				}
-				isFirst = false
+		case segment, ok := <-video:
+			if ok {
+				output.video = append(output.video, segment.Data)
+			} else {
+				video = nil // the stream ended
 			}
-			err := st.Muxer.Demuxer.Input(buf)
-			if err != nil {
-				return fmt.Errorf("controller.Muxer.Demuxer.Input: %w", err)
+		case segment, ok := <-audio:
+			if ok {
+				output.audio = append(output.audio, segment.Data)
+			} else {
+				audio = nil
 			}
-			break
+		}
+		if err := output.write(video != nil, audio != nil); err != nil {
+			return err
 		}
 	}
-
 	return nil
 }
 
-func (st *StreamHLSTask) mergeTSAudioSegments(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case newBuffer := <-st.AudioBufferChan:
-			st.Muxer.InputSafe(bytes.NewBuffer(newBuffer.Data))
+// tsOutput holds segments back until the first one of both streams is there, because the
+// output declares its streams before anything else.
+type tsOutput struct {
+	muxer        *StreamMuxer
+	declared     bool
+	video, audio [][]byte
+	// damaged decides what a segment that can't be read means. It may be nil.
+	damaged func(err error) error
+}
+
+// damaged is called for a segment that can't be read. A live recording goes on without it.
+func (st *StreamHLSTask) damaged(err error) error {
+	if !st.Limits.SkipFailed {
+		return err
+	}
+	st.TaskStats.MissedSegments.Inc()
+	return nil
+}
+
+// write writes the segments it holds, if it can. A stream that has ended isn't waited for.
+func (o *tsOutput) write(videoRuns, audioRuns bool) error {
+	if !o.declared {
+		if (videoRuns && len(o.video) == 0) || (audioRuns && len(o.audio) == 0) {
+			return nil
+		}
+		for _, held := range [][][]byte{o.video, o.audio} {
+			if len(held) == 0 {
+				continue
+			}
+			if err := guard(func() error { return o.muxer.AddStreams(bytes.NewBuffer(held[0])) }); err != nil {
+				err = fmt.Errorf("muxer.AddStreams: %w", err)
+				if o.damaged == nil || o.damaged(err) != nil {
+					return err
+				}
+				// The next segment will tell what is in the stream.
+				o.video, o.audio = nil, nil
+				return nil
+			}
+		}
+		o.declared = true
+	}
+	for _, data := range o.video {
+		if err := guard(func() error { return o.muxer.Demuxer.Input(bytes.NewReader(data)) }); err != nil {
+			err = fmt.Errorf("muxer.Demuxer.Input: %w", err)
+			if o.damaged == nil || o.damaged(err) != nil {
+				return err
+			}
+			o.muxer.resetDemuxer() // it stopped somewhere in the middle
 		}
 	}
+	for _, data := range o.audio {
+		// A damaged audio segment is skipped, it isn't worth losing the video for.
+		_ = guard(func() error { return o.muxer.AudioDemuxer.Input(bytes.NewReader(data)) })
+	}
+	o.video, o.audio = nil, nil
+	return o.muxer.Err()
+}
+
+// readFMP4 reads a segment. The parser finds nothing wrong with data that has no media in
+// it at all, such as a web page.
+func readFMP4(data []byte, read func([]byte) error) error {
+	if !bytes.Contains(data, []byte("moof")) {
+		return errors.New("not an fMP4 segment")
+	}
+	return guard(func() error { return read(data) })
 }
 
 func (st *StreamHLSTask) mergeFMP4Segments(ctx context.Context) error {
+	// Process audio and video as they arrive — channels enforce per-stream ordering.
+	// A channel that is closed is set to nil, which takes it out of the select.
+	video, audio := st.BufferChan, st.AudioBufferChan
 	if !st.HasAudioStream {
-		for {
-			select {
-			case <-ctx.Done():
-				return st.FMP4Demuxer.FlushAll()
-			case newBuffer := <-st.BufferChan:
-				err := st.FMP4Demuxer.ProcessSegment(newBuffer.Data)
-				if err != nil {
-					return fmt.Errorf("FMP4Demuxer.ProcessSegment: %w", err)
-				}
-			}
-		}
+		audio = nil
 	}
-
-	// Process audio and video as they arrive — channels enforce per-stream ordering
-	for {
+	for video != nil || audio != nil {
 		select {
 		case <-ctx.Done():
 			return st.FMP4Demuxer.FlushAll()
-		case newBuffer := <-st.BufferChan:
-			if err := st.FMP4Demuxer.ProcessSegment(newBuffer.Data); err != nil {
-				return fmt.Errorf("FMP4Demuxer.ProcessSegment: %w", err)
+		case newBuffer, ok := <-video:
+			if !ok {
+				video = nil
+				continue
 			}
-		case newBuffer := <-st.AudioBufferChan:
-			if err := st.FMP4Demuxer.ProcessAudioSegment(newBuffer.Data); err != nil {
-				return fmt.Errorf("FMP4Demuxer.ProcessAudioSegment: %w", err)
+			if err := readFMP4(newBuffer.Data, st.FMP4Demuxer.ProcessSegment); err != nil {
+				if err = st.damaged(fmt.Errorf("FMP4Demuxer.ProcessSegment: %w", err)); err != nil {
+					return err
+				}
+			}
+			if err := st.Muxer.Err(); err != nil {
+				return err
+			}
+		case newBuffer, ok := <-audio:
+			if !ok {
+				audio = nil
+				continue
+			}
+			if err := readFMP4(newBuffer.Data, st.FMP4Demuxer.ProcessAudioSegment); err != nil {
+				if err = st.damaged(fmt.Errorf("FMP4Demuxer.ProcessAudioSegment: %w", err)); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	if err := st.FMP4Demuxer.FlushAll(); err != nil {
+		return err
+	}
+	return st.Muxer.Err()
 }
 
-func (st *StreamHLSTask) downloadSegments(ctx context.Context) error {
+// trySend sends val on ch, unless ctx ends first. Download ends ctx for every reason there
+// is to stop, so a receiver that is gone never leaves a sender waiting.
+func trySend[T any](ctx context.Context, ch chan<- T, val T) bool {
 	select {
-	case <-st.initDone:
+	case ch <- val:
+		return true
 	case <-ctx.Done():
-		return nil
-	}
-
-	if st.HasAudioStream {
-		st.audioWg.Add(1)
-		go func() {
-			defer st.audioWg.Done()
-			if audioErr := st.downloadAudioSegments(ctx); audioErr != nil {
-				// Audio runs outside the errgroup; trip GraceFulStop so the
-				// video pipeline and tracker also wind down.
-				st.Global.GraceFulStop.Store(true)
-			}
-		}()
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case newChunk := <-st.SegmentChan:
-			seg := newChunk.Segment
-			segURL := buildURLFromBase(st.BaseUrl, seg.Segment)
-			respBytes, err := st.fetchSegmentBytes(ctx, segURL)
-			if err != nil {
-				return fmt.Errorf("fetchSegmentBytes %s: %w", seg.Segment, err)
-			}
-
-			respBytes, err = st.decryptSegment(ctx, respBytes, newChunk.Key)
-			if err != nil {
-				return fmt.Errorf("st.decryptSegment: %w", err)
-			}
-
-			st.SegmentCache.Set(seg.Segment, time.Now())
-
-			st.TaskStats.DownloadedSegments.Inc()
-			st.TaskStats.DownloadedBytes.Add(uint64(len(respBytes)))
-			st.TaskStats.DownloadedDuration.Add(int64(seg.Duration * 1500))
-			st.Global.TotalBytes.Add(uint64(len(respBytes)))
-			st.Global.DownloadedBytes.Add(uint64(len(respBytes)))
-
-			seqBuf := SequencedBuffer{MSN: newChunk.MSN, Data: respBytes}
-			if !trySend(st.BufferChan, seqBuf, st.Global.GraceFulStop) {
-				break
-			}
-			if st.SaveSegments {
-				n := st.segmentCounter.Inc()
-				fileLocation := filepath.Dir(st.FileLocation.Load())
-				segName := fmt.Sprintf("%06d_video_%s", n, segmentFileName(seg.Segment))
-				f, err := os.OpenFile(filepath.Join(fileLocation, segName), os.O_CREATE|os.O_WRONLY, 0666)
-				if err != nil {
-					return fmt.Errorf("os.OpenFile: %w", err)
-				}
-				_, err = f.Write(respBytes)
-				if err != nil {
-					f.Close()
-					return fmt.Errorf("f.Write: %w", err)
-				}
-				f.Close()
-			}
-			break
-		}
-	}
-}
-
-func (st *StreamHLSTask) downloadAudioSegments(ctx context.Context) error {
-	baseUrl := st.AudioBaseUrl
-	if baseUrl == nil {
-		baseUrl = st.BaseUrl
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case newChunk := <-st.AudioSegmentChan:
-			seg := newChunk.Segment
-			segURL := buildURLFromBase(baseUrl, seg.Segment)
-			respBytes, err := st.fetchSegmentBytes(ctx, segURL)
-			if err != nil {
-				return fmt.Errorf("fetchSegmentBytes %s: %w", seg.Segment, err)
-			}
-
-			respBytes, err = st.decryptSegment(ctx, respBytes, newChunk.Key)
-			if err != nil {
-				return fmt.Errorf("st.decryptSegment: %w", err)
-			}
-
-			st.AudioSegmentCache.Set(seg.Segment, time.Now())
-
-			st.TaskStats.DownloadedSegments.Inc()
-			st.TaskStats.DownloadedBytes.Add(uint64(len(respBytes)))
-			st.TaskStats.DownloadedDuration.Add(int64(seg.Duration * 1500))
-			st.Global.TotalBytes.Add(uint64(len(respBytes)))
-			st.Global.DownloadedBytes.Add(uint64(len(respBytes)))
-
-			seqBuf := SequencedBuffer{MSN: newChunk.MSN, Data: respBytes}
-			if !trySend(st.AudioBufferChan, seqBuf, st.Global.GraceFulStop) {
-				break
-			}
-			if st.SaveSegments {
-				n := st.segmentCounter.Inc()
-				fileLocation := filepath.Dir(st.FileLocation.Load())
-				segName := fmt.Sprintf("%06d_audio_%s", n, segmentFileName(seg.Segment))
-				f, err := os.OpenFile(filepath.Join(fileLocation, segName), os.O_CREATE|os.O_WRONLY, 0666)
-				if err != nil {
-					continue
-				}
-				_, err = f.Write(respBytes)
-				f.Close()
-			}
-		}
-	}
-}
-
-// segmentFetchAttempts bounds how many times a segment GET is retried before
-// the download is considered failed.
-const segmentFetchAttempts = 3
-
-// fetchSegmentBytes downloads a segment URL with bounded retries and short
-// backoff. Transport errors and non-2xx responses are treated as retryable.
-// After segmentFetchAttempts the last error is returned, which the caller
-// surfaces as a fatal download error rather than silently dropping the segment.
-func (st *StreamHLSTask) fetchSegmentBytes(ctx context.Context, segURL string) ([]byte, error) {
-	var lastErr error
-	for attempt := 1; attempt <= segmentFetchAttempts; attempt++ {
-		if attempt > 1 {
-			backoff := time.Duration(attempt-1) * 500 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff):
-			}
-			if st.Global.GraceFulStop.Load() {
-				return nil, fmt.Errorf("graceful stop")
-			}
-		}
-
-		req, err := gokhttp_requests.MakeGETRequest(ctx, segURL, st.Opts...)
-		if err != nil {
-			lastErr = fmt.Errorf("MakeGETRequest: %w", err)
-			continue
-		}
-		resp, err := st.HClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("hClient.Do: %w", err)
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			lastErr = fmt.Errorf("unexpected status %d", resp.StatusCode)
-			continue
-		}
-		data, err := gokhttp_responses.ResponseBytes(resp)
-		if err != nil {
-			lastErr = fmt.Errorf("ResponseBytes: %w", err)
-			continue
-		}
-		return data, nil
-	}
-	return nil, fmt.Errorf("after %d attempts: %w", segmentFetchAttempts, lastErr)
-}
-
-// trySend attempts to send on ch but aborts if GraceFulStop is set.
-// Returns false if the send was aborted.
-func trySend[T any](ch chan T, val T, stop *atomic.Bool) bool {
-	for {
-		if stop.Load() {
-			return false
-		}
-		select {
-		case ch <- val:
-			return true
-		case <-time.After(100 * time.Millisecond):
-		}
+		return false
 	}
 }
 

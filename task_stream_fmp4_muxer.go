@@ -2,6 +2,7 @@ package gokhttp_download
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -151,25 +152,22 @@ func (d *FMP4Demuxer) flushInterleaved() error {
 
 	if writeIdx > 0 {
 		d.pending = d.pending[writeIdx:]
-		d.hasAudio = false
-		d.hasVideo = false
-		d.maxAudioDts = 0
-		d.maxVideoDts = 0
+		d.hasAudio, d.hasVideo = false, false
+		d.maxAudioDts, d.maxVideoDts = 0, 0
 		for _, pkt := range d.pending {
-			if pkt.isVideo {
-				d.hasVideo = true
-				if pkt.dts > d.maxVideoDts {
-					d.maxVideoDts = pkt.dts
-				}
-			} else {
-				d.hasAudio = true
-				if pkt.dts > d.maxAudioDts {
-					d.maxAudioDts = pkt.dts
-				}
-			}
+			d.seen(pkt.isVideo, pkt.dts)
 		}
 	}
 	return nil
+}
+
+// seen keeps how far the pending packets of a kind go.
+func (d *FMP4Demuxer) seen(isVideo bool, dts uint64) {
+	if isVideo {
+		d.hasVideo, d.maxVideoDts = true, max(d.maxVideoDts, dts)
+	} else {
+		d.hasAudio, d.maxAudioDts = true, max(d.maxAudioDts, dts)
+	}
 }
 
 func (d *FMP4Demuxer) FlushAll() error {
@@ -220,66 +218,52 @@ func (d *FMP4Demuxer) processSegment(initData, segmentData []byte, state *fmp4Tr
 	for {
 		pkt, err := demuxer.ReadPacket()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return fmt.Errorf("demuxer.ReadPacket: %w", err)
 		}
 
-		tsType, ok := mp4CodecToTSStream[pkt.Cid]
-		if !ok {
+		streamId, ok := d.Muxer.Streams[mp4CodecToTSStream[pkt.Cid]]
+		if _, known := mp4CodecToTSStream[pkt.Cid]; !known || !ok {
 			continue
 		}
-		streamId, ok := d.Muxer.Streams[tsType]
-		if !ok {
-			continue
-		}
-
 		isVideo := pkt.Cid == mp4.MP4_CODEC_H264 || pkt.Cid == mp4.MP4_CODEC_H265
 		if isVideo && !d.seenKeyframe {
-			switch pkt.Cid {
-			case mp4.MP4_CODEC_H264:
-				if !codec.IsH264IDRFrame(pkt.Data) {
-					continue
-				}
-			case mp4.MP4_CODEC_H265:
-				if !codec.IsH265IDRFrame(pkt.Data) {
-					continue
-				}
+			if !isKeyframe(pkt) {
+				continue
 			}
 			d.seenKeyframe = true
 		}
-
-		if !d.originSet {
-			d.origin = pkt.Dts
-			d.originSet = true
+		if !d.place(isVideo, pkt.Dts) {
+			continue
 		}
-
-		pts := pkt.Pts - d.origin
 		dts := pkt.Dts - d.origin
-
-		d.pending = append(d.pending, pendingPacket{
-			streamId: streamId,
-			data:     pkt.Data,
-			pts:      pts,
-			dts:      dts,
-			isVideo:  isVideo,
-		})
-
-		if isVideo {
-			d.hasVideo = true
-			if dts > d.maxVideoDts {
-				d.maxVideoDts = dts
-			}
-		} else {
-			d.hasAudio = true
-			if dts > d.maxAudioDts {
-				d.maxAudioDts = dts
-			}
-		}
+		d.pending = append(d.pending, pendingPacket{streamId: streamId, data: pkt.Data, pts: pkt.Pts - d.origin, dts: dts, isVideo: isVideo})
+		d.seen(isVideo, dts)
 	}
 
 	return d.flushInterleaved()
+}
+
+func isKeyframe(packet *mp4.AVPacket) bool {
+	if packet.Cid == mp4.MP4_CODEC_H264 {
+		return codec.IsH264IDRFrame(packet.Data)
+	}
+	return codec.IsH265IDRFrame(packet.Data)
+}
+
+// maxLead is how much earlier than the picture sound can begin, in milliseconds. With more,
+// the times of the stream have started over.
+const maxLead = 10_000
+
+// place makes the first packet the begin of the recording. It returns false for sound from
+// before that, which has no place in it.
+func (d *FMP4Demuxer) place(isVideo bool, dts uint64) bool {
+	if !d.originSet {
+		d.origin, d.originSet = dts, true
+	}
+	return isVideo || dts >= d.origin || d.origin-dts > maxLead
 }
 
 func (d *FMP4Demuxer) ProcessSegment(segmentData []byte) error {
