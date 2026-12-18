@@ -3,7 +3,7 @@ module github.com/BRUHItsABunny/gOkHttp-download
 go 1.26.0
 
 require (
-	github.com/BRUHItsABunny/crypto-utils v0.0.5
+	github.com/BRUHItsABunny/crypto-utils v0.0.7
 	github.com/BRUHItsABunny/gOkHttp v0.3.12
 	github.com/BRUHItsABunny/gomedia v0.1.1
 	github.com/cornelk/hashmap v1.0.8
