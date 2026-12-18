@@ -3,8 +3,8 @@ github.com/BRUHItsABunny/crypto-utils v0.0.5 h1:R2GkyU2I3kM5q77HmDT6omoe530d+Ikn
 github.com/BRUHItsABunny/crypto-utils v0.0.5/go.mod h1:0P7k5dYqGmwk7zTjJue47aE2TRzNA9Fo3d4Bm5+SZIE=
 github.com/BRUHItsABunny/gOkHttp v0.3.12 h1:xEAeBFuKzcN8qCc0bURF9WktklB0138cSY+koEF32jw=
 github.com/BRUHItsABunny/gOkHttp v0.3.12/go.mod h1:VqY7yakZZXz3nkVfez03xqr22kkasxm1/HG5Ms7AsCs=
-github.com/BRUHItsABunny/gomedia v0.1.0 h1:VAM8lAdVJkjjJruBKacKfa4aGb/NSMs9Wx9x/GzBkHg=
-github.com/BRUHItsABunny/gomedia v0.1.0/go.mod h1:TCKsStHu5a1M+s13i3bSDQuS77xMrbgA0Ap1p4fGhPo=
+github.com/BRUHItsABunny/gomedia v0.1.1 h1:StnRAME5tInkppa3h6cht6EQSjT8JqAZAJPdHTyk/0o=
+github.com/BRUHItsABunny/gomedia v0.1.1/go.mod h1:TCKsStHu5a1M+s13i3bSDQuS77xMrbgA0Ap1p4fGhPo=
 github.com/OneOfOne/xxhash v1.2.8 h1:31czK/TI9sNkxIKfaUfGlU47BAxQ0ztGgd9vPyqimf8=
 github.com/OneOfOne/xxhash v1.2.8/go.mod h1:eZbhyaAYD41SGSSsnmcpxVoRiQ/MPUTjUdIIOT9Um7Q=
 github.com/cornelk/hashmap v1.0.8 h1:nv0AWgw02n+iDcawr5It4CjQIAcdMMKRrs10HOJYlrc=
